@@ -246,6 +246,9 @@ private:
     // The second display daemon may draw the always-on display instead
     bool m_secondDisplayAodEnabled = false;
     bool m_ambientOffloaded = false;
+    // Cleared when ReleaseAodOffload timed out, set again once the daemon
+    // reports anything
+    bool m_secondDisplayResponsive = true;
 };
 
 #endif // LIPSTICKCOMPOSITOR_H

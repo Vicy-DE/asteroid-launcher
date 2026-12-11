@@ -34,6 +34,7 @@
 #include <mce/mode-names.h>
 
 #include <QDBusConnection>
+#include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
@@ -774,6 +775,7 @@ void LipstickCompositor::watchSecondDisplay()
 
 void LipstickCompositor::secondDisplayRegistered()
 {
+    m_secondDisplayResponsive = true;
     QDBusMessage getAll = QDBusMessage::createMethodCall(SecondDisplayService, SecondDisplayPath,
                                                          "org.freedesktop.DBus.Properties", "GetAll");
     getAll << QString::fromLatin1(SecondDisplayInterface);
@@ -791,6 +793,7 @@ void LipstickCompositor::secondDisplayRegistered()
 
 void LipstickCompositor::secondDisplayUnregistered()
 {
+    m_secondDisplayResponsive = true;
     m_secondDisplayAodEnabled = false;
     setAmbientOffloaded(false);
 }
@@ -804,6 +807,7 @@ void LipstickCompositor::secondDisplayPropertiesChanged(const QString &interface
 
 void LipstickCompositor::updateSecondDisplay(const QVariantMap &properties)
 {
+    m_secondDisplayResponsive = true;
     if (properties.contains(AodOffloadEnabledProperty)) {
         m_secondDisplayAodEnabled = properties.value(AodOffloadEnabledProperty).toBool();
     }
@@ -831,6 +835,11 @@ void LipstickCompositor::releaseAmbientOffload()
     if (!m_ambientOffloaded && !m_secondDisplayAodEnabled) {
         return;
     }
+    if (!m_secondDisplayResponsive) {
+        // Do not hold up every display-on for a daemon that did not answer
+        setAmbientOffloaded(false);
+        return;
+    }
     // The second display may still own the panel, and nothing drawn here
     // would be visible: take the panel back before it is turned on.
     QDBusMessage release = QDBusMessage::createMethodCall(SecondDisplayService, SecondDisplayPath,
@@ -839,6 +848,11 @@ void LipstickCompositor::releaseAmbientOffload()
     const QDBusMessage reply = QDBusConnection::sessionBus().call(release, QDBus::Block, ReleaseAodOffloadTimeoutMs);
     if (reply.type() == QDBusMessage::ErrorMessage) {
         qWarning() << "ambient: ReleaseAodOffload failed:" << reply.errorMessage();
+        const QDBusError::ErrorType error = QDBusError(reply).type();
+        if (error == QDBusError::NoReply || error == QDBusError::Timeout || error == QDBusError::TimedOut) {
+            qWarning() << "ambient: not waiting for the second display again until it reports back";
+            m_secondDisplayResponsive = false;
+        }
     }
     setAmbientOffloaded(false);
 }
