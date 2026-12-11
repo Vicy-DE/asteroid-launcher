@@ -825,8 +825,10 @@ void LipstickCompositor::setAmbientOffloaded(bool offloaded)
     if (offloaded) {
         cancelAmbientUpdates();
     } else if (m_currentDisplayState == QMceDisplay::DisplayOff && !m_updatesEnabled) {
-        // Draw the always-on display again from the next minute on
+        // The panel shows what was last drawn here: draw the always-on
+        // display now, and from the next minute on again
         scheduleAmbientUpdate();
+        setAmbientUpdatesEnabled(true);
     }
 }
 
