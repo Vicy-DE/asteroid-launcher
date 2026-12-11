@@ -33,6 +33,11 @@
 #include <mce/dbus-names.h>
 #include <mce/mode-names.h>
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QSocketNotifier>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
@@ -44,6 +49,14 @@
 
 
 #define MCE_DISPLAY_LPM_SET_SUPPORTED "set_lpm_supported"
+
+// asteroid-seconddisplayd can let a co-processor draw the always-on display
+static const char SecondDisplayService[] = "org.asteroid.SecondDisplay";
+static const char SecondDisplayPath[] = "/Display";
+static const char SecondDisplayInterface[] = "org.asteroid.SecondDisplay.Display";
+static const char AodOffloadEnabledProperty[] = "AodOffloadEnabled";
+static const char AodOffloadActiveProperty[] = "AodOffloadActive";
+static const int ReleaseAodOffloadTimeoutMs = 1000;
 
 
 LipstickCompositor *LipstickCompositor::m_instance = 0;
@@ -113,6 +126,7 @@ LipstickCompositor::LipstickCompositor()
     connect(QGuiApplication::clipboard(), SIGNAL(dataChanged()), SLOT(clipboardDataChanged()));
 
     initializeAmbientAlarm();
+    watchSecondDisplay();
 
     QTimer::singleShot(0, this, SLOT(initialize()));
 }
@@ -690,6 +704,11 @@ void LipstickCompositor::scheduleAmbientUpdate()
     if (!ambientEnabled() || m_ambientAlarmFd < 0) {
         return;
     }
+    if (m_ambientOffloaded) {
+        // The second display keeps the time, no need to wake up every minute
+        cancelAmbientUpdates();
+        return;
+    }
 
     time_t now = time(nullptr);
     struct tm tmv;
@@ -728,6 +747,11 @@ void LipstickCompositor::ambientAlarmFired()
     ssize_t n = read(m_ambientAlarmFd, &expirations, sizeof(expirations));
     Q_UNUSED(n);
 
+    if (m_ambientOffloaded) {
+        releaseAmbientWakeup();
+        return;
+    }
+
     m_ambientWakeupTimeout.start();
     if (m_currentDisplayState == QMceDisplay::DisplayOn || !ambientEnabled()) {
         return;
@@ -736,13 +760,96 @@ void LipstickCompositor::ambientAlarmFired()
     setAmbientUpdatesEnabled(true);
 }
 
+void LipstickCompositor::watchSecondDisplay()
+{
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    QDBusServiceWatcher *watcher = new QDBusServiceWatcher(SecondDisplayService, bus,
+        QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration, this);
+    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, &LipstickCompositor::secondDisplayRegistered);
+    connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, &LipstickCompositor::secondDisplayUnregistered);
+    bus.connect(SecondDisplayService, SecondDisplayPath, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                this, SLOT(secondDisplayPropertiesChanged(QString,QVariantMap,QStringList)));
+    secondDisplayRegistered();
+}
+
+void LipstickCompositor::secondDisplayRegistered()
+{
+    QDBusMessage getAll = QDBusMessage::createMethodCall(SecondDisplayService, SecondDisplayPath,
+                                                         "org.freedesktop.DBus.Properties", "GetAll");
+    getAll << QString::fromLatin1(SecondDisplayInterface);
+    // Only ask a running daemon, the watcher tells when one starts
+    getAll.setAutoStartService(false);
+    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(getAll), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        const QDBusPendingReply<QVariantMap> reply = *watcher;
+        if (!reply.isError()) {
+            updateSecondDisplay(reply.value());
+        }
+    });
+}
+
+void LipstickCompositor::secondDisplayUnregistered()
+{
+    m_secondDisplayAodEnabled = false;
+    setAmbientOffloaded(false);
+}
+
+void LipstickCompositor::secondDisplayPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &)
+{
+    if (interface == QLatin1String(SecondDisplayInterface)) {
+        updateSecondDisplay(changed);
+    }
+}
+
+void LipstickCompositor::updateSecondDisplay(const QVariantMap &properties)
+{
+    if (properties.contains(AodOffloadEnabledProperty)) {
+        m_secondDisplayAodEnabled = properties.value(AodOffloadEnabledProperty).toBool();
+    }
+    if (properties.contains(AodOffloadActiveProperty)) {
+        setAmbientOffloaded(properties.value(AodOffloadActiveProperty).toBool());
+    }
+}
+
+void LipstickCompositor::setAmbientOffloaded(bool offloaded)
+{
+    if (m_ambientOffloaded == offloaded) {
+        return;
+    }
+    m_ambientOffloaded = offloaded;
+    if (offloaded) {
+        cancelAmbientUpdates();
+    } else if (m_currentDisplayState == QMceDisplay::DisplayOff && !m_updatesEnabled) {
+        // Draw the always-on display again from the next minute on
+        scheduleAmbientUpdate();
+    }
+}
+
+void LipstickCompositor::releaseAmbientOffload()
+{
+    if (!m_ambientOffloaded && !m_secondDisplayAodEnabled) {
+        return;
+    }
+    // The second display may still own the panel, and nothing drawn here
+    // would be visible: take the panel back before it is turned on.
+    QDBusMessage release = QDBusMessage::createMethodCall(SecondDisplayService, SecondDisplayPath,
+                                                          SecondDisplayInterface, "ReleaseAodOffload");
+    release.setAutoStartService(false);
+    const QDBusMessage reply = QDBusConnection::sessionBus().call(release, QDBus::Block, ReleaseAodOffloadTimeoutMs);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        qWarning() << "ambient: ReleaseAodOffload failed:" << reply.errorMessage();
+    }
+    setAmbientOffloaded(false);
+}
+
 void LipstickCompositor::setAmbientUpdatesEnabled(bool enabled)
 {
     if (enabled) {
         if (m_currentDisplayState == QMceDisplay::DisplayOn) {
             return;
         }
-        if (!ambientEnabled()) {
+        if (!ambientEnabled() || m_ambientOffloaded) {
             return;
         }
     }
@@ -776,6 +883,7 @@ void LipstickCompositor::setUpdatesEnabled(bool enabled, bool inAmbientMode)
         } else {
             if (!inAmbientMode) {
                 cancelAmbientUpdates();
+                releaseAmbientOffload();
             }
             if (m_window->handle() && !inAmbientMode) {
                 QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("DisplayOn");

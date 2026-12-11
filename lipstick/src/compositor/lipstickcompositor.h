@@ -175,6 +175,10 @@ private slots:
 
     void onToplevelCreated(QWaylandXdgToplevel * topLevel, QWaylandXdgSurface * shellSurface);
 
+    void secondDisplayRegistered();
+    void secondDisplayUnregistered();
+    void secondDisplayPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+
 private:
     friend class LipstickCompositorWindow;
     friend class NotificationPreviewPresenter;
@@ -197,6 +201,11 @@ private:
     void cancelAmbientUpdates();
     void ambientAlarmFired();
     void releaseAmbientWakeup();
+
+    void watchSecondDisplay();
+    void updateSecondDisplay(const QVariantMap &properties);
+    void setAmbientOffloaded(bool offloaded);
+    void releaseAmbientOffload();
 
     static LipstickCompositor *m_instance;
 
@@ -234,6 +243,9 @@ private:
     QSocketNotifier *m_ambientAlarmNotifier;
     int m_ambientWakeupFd = -1;
     QTimer m_ambientWakeupTimeout;
+    // The second display daemon may draw the always-on display instead
+    bool m_secondDisplayAodEnabled = false;
+    bool m_ambientOffloaded = false;
 };
 
 #endif // LIPSTICKCOMPOSITOR_H
